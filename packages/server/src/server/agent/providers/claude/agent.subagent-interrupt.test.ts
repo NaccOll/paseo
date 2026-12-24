@@ -40,7 +40,15 @@ function buildOpenQueryMock() {
         });
       }
     }),
-    interrupt: vi.fn(async () => undefined),
+    interrupt: vi.fn(async () => {
+      pending.push({
+        type: "result",
+        subtype: "error_during_execution",
+        errors: ["Request was aborted."],
+        session_id: "bg-session",
+      });
+      settle();
+    }),
     return: vi.fn(async () => {
       finished = true;
       settle();

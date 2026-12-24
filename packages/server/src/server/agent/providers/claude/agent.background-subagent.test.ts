@@ -17,7 +17,6 @@ import type { AgentSession, AgentStreamEvent } from "../../agent-sdk-types.js";
 import type { AgentTimelineRow } from "../../agent-manager.js";
 import { projectTimelineRows } from "../../timeline-projection.js";
 import { ClaudeAgentClient } from "./agent.js";
-import { asInternals } from "../../../test-utils/class-mocks.js";
 import { streamSession } from "../test-utils/session-stream-adapter.js";
 
 /**
@@ -1136,8 +1135,26 @@ async function createWithdrawableSession() {
   return { session, withdrawn, promptIterator: () => nativeInput };
 }
 
-interface SessionRuntimeInternals {
-  mainTurnInFlight: boolean;
+const ABORTED_RESULT = {
+  type: "result",
+  subtype: "error_during_execution",
+  errors: ["Request was aborted."],
+  session_id: "withdrawable-session",
+};
+
+/** Frames are read in order, so once this shows up everything pushed before it was read too. */
+async function claudeSays(
+  session: AgentSession,
+  withdrawn: ReturnType<typeof createWithdrawableQuery>,
+  text: string,
+): Promise<void> {
+  const spoken = new Promise<void>((resolve) => {
+    session.subscribe((event) => {
+      if (event.type === "timeline" && event.item.type === "assistant_message") resolve();
+    });
+  });
+  withdrawn.push({ type: "assistant", message: { content: text } });
+  await spoken;
 }
 
 test("a prompt withdrawn before Claude starts leaves the runtime stoppable", async () => {
@@ -1172,15 +1189,17 @@ test("a prompt Claude had already started keeps the runtime held after the cance
       command_uuid: prompt.value.uuid,
       state: "started",
     });
-    await vi.waitFor(() =>
-      expect(asInternals<SessionRuntimeInternals>(session).mainTurnInFlight).toBe(true),
-    );
+    await claudeSays(session, withdrawn, "WORKING");
 
-    await session.interrupt();
+    const stopping = session.interrupt();
+    await vi.waitFor(() => expect(withdrawn.query.interrupt).toHaveBeenCalled());
 
     // Nothing was left to withdraw, so the withdrawal must not clear the turn it never took.
     expect(withdrawn.query.cancelAsyncMessage).not.toHaveBeenCalled();
     expect(await session.canStopRuntime!()).toBe(false);
+
+    withdrawn.push(ABORTED_RESULT);
+    await stopping;
   } finally {
     await session.close();
   }
@@ -1196,20 +1215,21 @@ test("withdrawing a queued steer during a started turn before init keeps the run
       command_uuid: prompt.value.uuid,
       state: "started",
     });
-    await vi.waitFor(() =>
-      expect(asInternals<SessionRuntimeInternals>(session).mainTurnInFlight).toBe(true),
-    );
+    await claudeSays(session, withdrawn, "WORKING");
     const steer = await session.steerActiveTurn!("wait actually", { expectedTurnId: turnId });
     expect(steer.status).toBe("accepted");
     const steeredPrompt = await promptIterator().next();
 
-    await session.interrupt();
+    const stopping = session.interrupt();
 
     await vi.waitFor(() => {
       expect(withdrawn.query.cancelAsyncMessage).toHaveBeenCalledWith(steeredPrompt.value.uuid);
       expect(withdrawn.query.interrupt).toHaveBeenCalled();
     });
     expect(await session.canStopRuntime!()).toBe(false);
+
+    withdrawn.push(ABORTED_RESULT);
+    await stopping;
   } finally {
     await session.close();
   }

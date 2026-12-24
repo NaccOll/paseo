@@ -89,7 +89,15 @@ export function createQueryFactoryForTurns(
         }
         return { done: false, value: queuedMessages.shift() };
       }),
-      interrupt: vi.fn(async () => undefined),
+      interrupt: vi.fn(async () => {
+        enqueue(
+          createSuccessResult({
+            subtype: "error_during_execution",
+            is_error: true,
+            errors: ["Request was aborted."],
+          }),
+        );
+      }),
       return: vi.fn(async () => {
         closedRef.value = true;
         wakeNextWaiter();

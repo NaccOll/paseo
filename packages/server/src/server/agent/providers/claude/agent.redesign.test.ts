@@ -77,18 +77,6 @@ async function createSession() {
   });
 }
 
-function createSessionWithLogger(logger: Logger) {
-  const client = new ClaudeAgentClient({
-    logger,
-    queryFactory: sdkQueryFactory,
-    resolveBinary: async () => "/test/claude/bin",
-  });
-  return client.createSession({
-    provider: "claude",
-    cwd: process.cwd(),
-  });
-}
-
 const sdkQueryFactory = vi.fn();
 
 interface CapturedLog {
@@ -137,10 +125,6 @@ function createSpyLogger(): {
     warn,
     error,
   };
-}
-
-function extractStringLogArgs(calls: unknown[][]): string[] {
-  return calls.flatMap((args) => args.filter((arg): arg is string => typeof arg === "string"));
 }
 
 function restoreEnvValue(key: string, previousValue: string | undefined): void {
@@ -422,55 +406,6 @@ test("logs redacted query summary and never leaks sentinel secrets", async () =>
     } else {
       process.env.PASEO_TEST_SENTINEL_SECRET = previousEnv;
     }
-  }
-});
-
-test("interruptActiveTurn only interrupts the active query without info logs", async () => {
-  const spy = createSpyLogger();
-  const session = await createSessionWithLogger(spy.logger);
-  const internal: {
-    query: {
-      interrupt: () => Promise<void>;
-      return?: () => Promise<void>;
-      close?: () => void;
-    } | null;
-    input: { end: () => void } | null;
-    queryRestartNeeded: boolean;
-    mainTurnInFlight: boolean;
-    interruptActiveTurn: () => Promise<void>;
-  } = asInternals(session);
-  const interrupt = vi.fn(async () => undefined);
-  const queryReturn = vi.fn(async () => undefined);
-  const end = vi.fn(() => undefined);
-  internal.query = {
-    interrupt,
-    return: queryReturn,
-    close: vi.fn(() => undefined),
-  };
-  internal.input = { end };
-  internal.queryRestartNeeded = false;
-  internal.mainTurnInFlight = true;
-
-  try {
-    await internal.interruptActiveTurn();
-
-    const interruptInfoMessages = extractStringLogArgs(spy.info.mock.calls).filter((message) =>
-      message.includes("interruptActiveTurn"),
-    );
-    const interruptDebugMessages = extractStringLogArgs(spy.debug.mock.calls).filter((message) =>
-      message.includes("interruptActiveTurn"),
-    );
-
-    expect(interruptInfoMessages).toEqual([]);
-    expect(interruptDebugMessages).toEqual([]);
-    expect(interrupt).toHaveBeenCalledTimes(1);
-    expect(queryReturn).not.toHaveBeenCalled();
-    expect(end).not.toHaveBeenCalled();
-    expect(internal.query).not.toBeNull();
-    expect(internal.input).not.toBeNull();
-    expect(internal.queryRestartNeeded).toBe(false);
-  } finally {
-    await session.close();
   }
 });
 
@@ -1550,10 +1485,6 @@ test("session state never opens or closes a foreground turn", async () => {
   await session.close();
 });
 
-interface InterruptInternals extends SessionStateInternals {
-  pendingInterruptAbort: boolean;
-}
-
 type InterruptibleQueryMock = QueryMock & { cancelAsyncMessage: ReturnType<typeof vi.fn> };
 
 function createInterruptibleQueryMock(): InterruptibleQueryMock {
@@ -1582,7 +1513,6 @@ test("an interrupt before Claude starts the message withdraws it instead of inte
   const queryMock = createInterruptibleQueryMock();
   sdkQueryFactory.mockImplementation(() => queryMock);
   const session = await createSession();
-  const internal: InterruptInternals = asInternals(session);
   const events: AgentStreamEvent[] = [];
   session.subscribe((event) => events.push(event));
 
@@ -1590,11 +1520,9 @@ test("an interrupt before Claude starts the message withdraws it instead of inte
   // Claude has not acknowledged the message yet: no init, no command_lifecycle "started".
   await session.interrupt();
 
-  await vi.waitFor(() => expect(queryMock.cancelAsyncMessage).toHaveBeenCalledTimes(1));
+  expect(queryMock.cancelAsyncMessage).toHaveBeenCalledTimes(1);
   expect(queryMock.cancelAsyncMessage).toHaveBeenCalledWith(await readFirstPromptUuid());
   expect(queryMock.interrupt).not.toHaveBeenCalled();
-  // No result follows an interrupt that never happened, so no flag may wait for one.
-  expect(internal.pendingInterruptAbort).toBe(false);
   expect(events.filter((event) => event.type === "turn_canceled")).toHaveLength(1);
 
   await session.close();
@@ -1606,15 +1534,16 @@ test("an interrupt after Claude took the message but before it started stops it"
   queryMock.cancelAsyncMessage.mockImplementation(async () => false);
   sdkQueryFactory.mockImplementation(() => queryMock);
   const session = await createSession();
-  const internal: InterruptInternals = asInternals(session);
+  const internal: SessionStateInternals = asInternals(session);
 
   await session.startTurn("hello");
   // No command_lifecycle "started" or init has reached Paseo yet.
-  await session.interrupt();
+  const stopping = session.interrupt();
 
   await vi.waitFor(() => expect(queryMock.interrupt).toHaveBeenCalledTimes(1));
   expect(queryMock.cancelAsyncMessage).toHaveBeenCalledWith(await readFirstPromptUuid());
-  expect(internal.pendingInterruptAbort).toBe(true);
+  await internal.routeSdkMessageFromPump(abortedResult(), queryMock);
+  await stopping;
 
   await session.close();
 });
@@ -1627,16 +1556,19 @@ test("a prompt sent while a stopped prompt is being withdrawn is not withdrawn t
   );
   sdkQueryFactory.mockImplementation(() => queryMock);
   const session = await createSession();
+  const internal: SessionStateInternals = asInternals(session);
 
   await session.startTurn("first");
   const firstUuid = await readFirstPromptUuid();
-  await session.interrupt();
+  const stopping = session.interrupt();
   await vi.waitFor(() => expect(queryMock.cancelAsyncMessage).toHaveBeenCalledTimes(1));
 
   await session.startTurn("second");
   settleWithdrawal(false);
 
   await vi.waitFor(() => expect(queryMock.interrupt).toHaveBeenCalledTimes(1));
+  await internal.routeSdkMessageFromPump(commandLifecycle(firstUuid ?? "", "cancelled"), queryMock);
+  await stopping;
   expect(queryMock.cancelAsyncMessage).toHaveBeenCalledTimes(1);
   expect(queryMock.cancelAsyncMessage).toHaveBeenCalledWith(firstUuid);
 
@@ -1647,7 +1579,7 @@ test("an interrupt while only background subagents run never reaches Claude", as
   const queryMock = createInterruptibleQueryMock();
   sdkQueryFactory.mockImplementation(() => queryMock);
   const session = await createSession();
-  const internal: InterruptInternals = asInternals(session);
+  const internal: SessionStateInternals = asInternals(session);
 
   await session.startTurn("delegate to a helper");
   const promptUuid = await readFirstPromptUuid();
@@ -1664,68 +1596,6 @@ test("an interrupt while only background subagents run never reaches Claude", as
 
   expect(queryMock.interrupt).not.toHaveBeenCalled();
   expect(queryMock.cancelAsyncMessage).not.toHaveBeenCalled();
-  expect(internal.pendingInterruptAbort).toBe(false);
-
-  await session.close();
-});
-
-test("an interrupt during a main turn interrupts Claude once and drops the aborted result", async () => {
-  const queryMock = createInterruptibleQueryMock();
-  sdkQueryFactory.mockImplementation(() => queryMock);
-  const session = await createSession();
-  const internal: InterruptInternals = asInternals(session);
-  const events: AgentStreamEvent[] = [];
-  session.subscribe((event) => events.push(event));
-
-  await session.startTurn("long task");
-  const promptUuid = await readFirstPromptUuid();
-  await internal.routeSdkMessageFromPump(commandLifecycle(promptUuid ?? "", "started"), queryMock);
-  await internal.routeSdkMessageFromPump(claudeTurnInit(), queryMock);
-
-  await session.interrupt();
-  await vi.waitFor(() => expect(queryMock.interrupt).toHaveBeenCalledTimes(1));
-  // Claude already started the message, so there is nothing to withdraw.
-  expect(queryMock.cancelAsyncMessage).not.toHaveBeenCalled();
-  expect(internal.pendingInterruptAbort).toBe(true);
-
-  // A replacement starts before the aborted turn reports its result.
-  const { turnId } = await session.startTurn("replacement");
-  await internal.routeSdkMessageFromPump(abortedResult(), queryMock);
-  expect(internal.activeForegroundTurnId).toBe(turnId);
-  expect(internal.pendingInterruptAbort).toBe(false);
-  expect(events.filter((event) => event.type === "turn_failed")).toHaveLength(0);
-
-  await internal.routeSdkMessageFromPump(claudeTurnInit(), queryMock);
-  await internal.routeSdkMessageFromPump(successResult(), queryMock);
-  expect(internal.activeForegroundTurnId).toBeNull();
-  expect(queryMock.interrupt).toHaveBeenCalledTimes(1);
-
-  await session.close();
-});
-
-test("a new turn clears an interrupt flag no result will consume", async () => {
-  const session = await createSession();
-  const internal: InterruptInternals = asInternals(session);
-  const queryMock = createPendingQueryMock();
-  const events: AgentStreamEvent[] = [];
-  session.subscribe((event) => events.push(event));
-
-  // An interrupt that landed just after its turn had ended: Claude emits no result for it.
-  internal.pendingInterruptAbort = true;
-
-  await internal.routeSdkMessageFromPump(claudeTurnInit(), queryMock);
-  expect(internal.pendingInterruptAbort).toBe(false);
-  expect(internal.autonomousTurn?.id).toEqual(
-    expect.stringMatching(/^autonomous-turn-[0-9a-f-]{36}-1$/),
-  );
-
-  // This turn's own failure is reported, not swallowed as the interrupted turn's leftover.
-  await internal.routeSdkMessageFromPump(
-    { ...abortedResult(), errors: ["API Error: 500 upstream failure"] },
-    queryMock,
-  );
-  expect(events.filter((event) => event.type === "turn_failed")).toHaveLength(1);
-  expect(internal.autonomousTurn).toBeNull();
 
   await session.close();
 });
